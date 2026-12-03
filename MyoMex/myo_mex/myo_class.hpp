@@ -358,6 +358,19 @@ public:
       knownMyos[ii]->syncDataSources();
   }
   
+  // reset
+  // Free all MyoData and forget all myos. myo_mex calls this on init and
+  // delete so that re-initializing in the same MATLAB session (e.g. after a
+  // Myo was lost) never sees MyoData left over from the previous Hub.
+  void reset()
+  {
+    for (size_t ii = 0; ii < knownMyos.size(); ii++)
+      delete knownMyos[ii];
+    knownMyos.clear();
+    addDataEnabled = false;
+    addEmgEnabled = false;
+  }
+
   // getCountMyos
   // Get current number of myos
   const unsigned int getCountMyos() { return knownMyos.size(); }
@@ -394,12 +407,24 @@ public:
   }
   void onDisconnect(myo::Myo* myo, uint64_t timestamp)
   {
-    knownMyos.erase(knownMyos.begin()+getMyoID(myo,timestamp)-1);
+    // Remove myo from knownMyos and free its MyoData. Don't use getMyoID()
+    // here: it would add an unknown myo just to erase it again.
+    for (size_t ii = 0; ii < knownMyos.size(); ii++) {
+      if (knownMyos[ii]->getInstance() == myo) {
+        delete knownMyos[ii];
+        knownMyos.erase(knownMyos.begin()+ii);
+        return;
+      }
+    }
   }
   void onLock(myo::Myo* myo, uint64_t timestamp)
   {
     // shamelessly unlock the device
-    myo->unlock(myo::Myo::unlockHold);
+    // unlock() throws when libmyo reports an error (e.g. the Myo is going
+    // away). This callback runs inside the Myo SDK, so don't let it throw.
+    try {
+      myo->unlock(myo::Myo::unlockHold);
+    } catch (const std::exception&) {}
   }
   void onOrientationData(myo::Myo* myo, uint64_t timestamp, const myo::Quaternion<float>& q)
   {

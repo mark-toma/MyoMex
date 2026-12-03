@@ -10,11 +10,16 @@
 #include <windows.h>      // win api for threading support
 #include <process.h>      // process/thread support
 #include <queue>          // standard type for fifo queue
+#include <exception>      // std::exception, thrown by the Myo SDK on errors
+#include <stdio.h>        // snprintf
 #include "myo/myo.hpp"
 #include "myo_class.hpp"
 
 // macros
-#define MAKE_NEG_VAL_ZERO(val) (val<0)?(0):(val)
+// Number of samples that can be read from a queue holding count samples while
+// leaving READ_BUFFER samples behind. count is unsigned, so compare before
+// subtracting: (count-READ_BUFFER) would wrap around to ~4e9 when count<2.
+#define READABLE_COUNT(count) (((count)>READ_BUFFER)?((count)-READ_BUFFER):(0))
 
 // indeces of output args (into plhs[*])
 #define DATA_STRUCT_OUT_NUM    0
@@ -51,6 +56,11 @@ unsigned int threadID;
 HANDLE hThread;
 HANDLE hMutex;
 
+// streaming thread failure, written by the thread and read by
+// get_streaming_data, both while holding hMutex
+volatile bool threadFailed = false;
+char threadErrMsg[256] = "";
+
 // thread routine
 unsigned __stdcall runThreadFunc( void* pArguments ) {
   while ( runThreadFlag ) { // unset isStreaming to terminate thread
@@ -61,9 +71,21 @@ unsigned __stdcall runThreadFunc( void* pArguments ) {
     {
       case WAIT_OBJECT_0: // The thread got ownership of the mutex
         // --- CRITICAL SECTION - holding lock
-        pHub->runOnce(STREAMING_TIMEOUT); // run callbacks to collector
+        // runOnce throws when libmyo reports an error. An exception that
+        // escapes this thread terminates MATLAB, so catch it, keep its
+        // message for get_streaming_data to report, and end the thread.
+        try {
+          pHub->runOnce(STREAMING_TIMEOUT); // run callbacks to collector
+        } catch (const std::exception& e) {
+          snprintf(threadErrMsg,sizeof(threadErrMsg),"%s",e.what());
+          threadFailed = true;
+        } catch (...) {
+          snprintf(threadErrMsg,sizeof(threadErrMsg),"unknown exception");
+          threadFailed = true;
+        }
         // END CRITICAL SECTION - release lock
         if (! ReleaseMutex(hMutex)) { return FALSE; } // acquired bad mutex
+        if (threadFailed) { return FALSE; } // reported by get_streaming_data
         break;
       case WAIT_ABANDONED:
         return FALSE; // acquired bad mutex
@@ -148,33 +170,61 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             !(mxGetM(prhs[1])==1 && mxGetM(prhs[1])==1) )
       mexErrMsgTxt("myo_mex init requires a numeric scalar countMyos as the second input.");
     
+    // Start from a clean collector (no MyoData left from a previous Hub)
+    collector.reset();
+
     // Get input counyMyos and set up collector accordingly
     countMyosRequired = *mxGetPr(prhs[1]);
     if (countMyosRequired==1)
       collector.addEmgEnabled = true;
-    
-    // Instantiate a Hub and get a Myo
-    pHub = new myo::Hub("com.mark-toma.myo_mex");
-    if ( !pHub )
-      mexErrMsgTxt("Hub failed to init!");
-    pMyo = pHub->waitForMyo(5);
-    if ( !pMyo )
-      mexErrMsgTxt("Myo failed to init!");
-    
-    // configure myo and hub
-    pHub->setLockingPolicy(myo::Hub::lockingPolicyNone); // TODO: What does this do?
-    pHub->addListener(&collector);
-    
+
+    // The Myo SDK reports errors by throwing C++ exceptions (e.g. when Myo
+    // Connect is not running). An exception that escapes mexFunction
+    // terminates MATLAB, so the SDK calls are guarded and their errors are
+    // raised as MATLAB errors after cleaning up. mexErrMsgTxt is never
+    // called inside the try block.
+    char errMsg[256] = "";
+    pHub = NULL;
+    pMyo = NULL;
+    try {
+      // Instantiate a Hub and get a Myo
+      pHub = new myo::Hub("com.mark-toma.myo_mex");
+      pMyo = pHub->waitForMyo(5);
+      if ( pMyo ) {
+        // configure myo and hub
+        pHub->setLockingPolicy(myo::Hub::lockingPolicyNone); // TODO: What does this do?
+        pHub->addListener(&collector);
+        // Let Hub run callbacks on collector so we can figure out how many
+        // Myos are connected to Myo Connect so we can assert countMyosRequired
+        pHub->run(INIT_DELAY);
+      }
+    } catch (const std::exception& e) {
+      snprintf(errMsg,sizeof(errMsg),"Myo SDK error during init: %s",e.what());
+    }
+    bool myoFound = (pMyo != NULL);
+    if ( errMsg[0] || !myoFound || countMyosRequired!=collector.getCountMyos() ) {
+      // don't leave a live Hub behind when init fails
+      if (pHub!=NULL)
+        delete pHub;
+      pHub = NULL;
+      pMyo = NULL;
+      collector.reset();
+      if ( errMsg[0] )
+        mexErrMsgTxt(errMsg);
+      if ( !myoFound )
+        mexErrMsgTxt("Myo failed to init!");
+      mexErrMsgTxt("myo_mex failed to initialize with countMyos.\n");
+    }
+
     // instantiate mutex
     hMutex = CreateMutex(NULL,FALSE,NULL);
-    if (hMutex == NULL)
+    if (hMutex == NULL) {
+      delete pHub;
+      pHub = NULL;
+      pMyo = NULL;
+      collector.reset();
       mexErrMsgTxt("Failed to set up mutex.\n");
-    
-    // Let Hub run callbacks on collector so we can figure out how many
-    // Myos are connected to Myo Connect so we can assert countMyosRequired
-    pHub->run(INIT_DELAY);
-    if (countMyosRequired!=collector.getCountMyos())
-      mexErrMsgTxt("myo_mex failed to initialize with countMyos.\n");
+    }
     
     // Flush the data queues with syncDataSources
     // Note: This pops the oldest samples of data off the front of all
@@ -198,6 +248,8 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     
     collector.addDataEnabled = true; // lets collector handle data events
     // dispatch concurrent task
+    threadFailed = false; // no thread is running, so no lock is needed here
+    threadErrMsg[0] = '\0';
     runThreadFlag = true;
     hThread = (HANDLE)_beginthreadex( NULL, 0, &runThreadFunc, NULL, 0, &threadID );
     if ( !hThread )
@@ -213,11 +265,38 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     if ( nlhs>1 )
       mexErrMsgTxt("myo_mex too many outputs specified.\n");
     
+    // Get ahold of the lock before touching collector. The streaming thread
+    // changes knownMyos (onConnect/onDisconnect) and the data queues while
+    // it holds this lock, so reading them without it races with a Myo
+    // disconnecting and can dereference a removed MyoData (crashes MATLAB).
+    // The lock is held until the queues are drained; release it before any
+    // mexErrMsgTxt, which does not return.
+    DWORD dwWaitResult;
+    dwWaitResult = WaitForSingleObject(hMutex,INFINITE);
+    if ( dwWaitResult == WAIT_ABANDONED ) {
+      ReleaseMutex(hMutex);
+      mexErrMsgTxt("Acquired abandoned lock\n");
+    } else if ( dwWaitResult != WAIT_OBJECT_0 ) {
+      mexErrMsgTxt("Failed to acquire lock\n");
+    }
+    // --- CRITICAL SECTION - holding lock
+
+    // Report a Myo SDK error caught by the streaming thread (which has
+    // already ended) as a MATLAB error, like a lost Myo
+    if ( threadFailed ) {
+      char errMsg[320];
+      snprintf(errMsg,sizeof(errMsg),"myo_mex streaming thread failed: %s\n",threadErrMsg);
+      ReleaseMutex(hMutex);
+      mexErrMsgTxt(errMsg);
+    }
+
     // Verify that collector still has all of its Myos, otherwise error out
     unsigned int countMyos = collector.getCountMyos();
-    if ( countMyos != countMyosRequired )
+    if ( countMyos != countMyosRequired ) {
+      ReleaseMutex(hMutex);
       mexErrMsgTxt("myo_mex countMyos is inconsistent with initialization... We lost a Myo!");
-    
+    }
+
     // Declarations and initializations and stuff
     unsigned int iiIMU1=0; // Index into output matrices when reading queue
     unsigned int iiEMG1=0;
@@ -235,60 +314,43 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     mxArray *outData2[NUM_FIELDS];
     
     // Compute size of output matrices
-    szIMU1 = collector.getCountIMU(1)-READ_BUFFER;
+    szIMU1 = READABLE_COUNT(collector.getCountIMU(1));
     if (countMyos<2) {
-      szEMG1 = collector.getCountEMG(1)-READ_BUFFER;
+      szEMG1 = READABLE_COUNT(collector.getCountEMG(1));
     } else {
-      szIMU2 = collector.getCountIMU(2)-READ_BUFFER;
+      szIMU2 = READABLE_COUNT(collector.getCountIMU(2));
     }
-    
-    szIMU1 = MAKE_NEG_VAL_ZERO(szIMU1);
-    szEMG1 = MAKE_NEG_VAL_ZERO(szEMG1);
-    szIMU2 = MAKE_NEG_VAL_ZERO(szIMU2);
-    szEMG2 = MAKE_NEG_VAL_ZERO(szEMG2);
 
     // Initialize output matrices
     makeOutputIMU(outData1,szIMU1);
     makeOutputEMG(outData1,szEMG1);
     makeOutputIMU(outData2,szIMU2);
     makeOutputEMG(outData2,szEMG2);
-      
-    // Now get ahold of the lock and iteratively drain the queue while
-    // filling outDataN matrices
-    DWORD dwWaitResult;
-    dwWaitResult = WaitForSingleObject(hMutex,INFINITE);
-    switch (dwWaitResult)
-    {
-      case WAIT_OBJECT_0: // The thread got ownership of the mutex
-        // --- CRITICAL SECTION - holding lock
-        while (iiIMU1<szIMU1) { // Read from Myo 1 IMU
-          frameIMU1 = collector.getFrameIMU(1);
-          fillOutputIMU(outData1,frameIMU1,iiIMU1,szIMU1);
-          iiIMU1++;
-        }
-        while (iiEMG1<szEMG1) { // Read from Myo 1 EMG
-          frameEMG1 = collector.getFrameEMG(1);
-          fillOutputEMG(outData1,frameEMG1,iiEMG1,szEMG1);
-          iiEMG1++;
-        }
-        while (iiIMU2<szIMU2) { // Read from Myo 2 IMU
-          frameIMU2 = collector.getFrameIMU(2);
-          fillOutputIMU(outData2,frameIMU2,iiIMU2,szIMU2);
-          iiIMU2++;
-        }
-        while (iiEMG2<szEMG2) { // Read from Myo 2 EMG
-          frameEMG2 = collector.getFrameEMG(2);
-          fillOutputEMG(outData2,frameEMG2,iiEMG2,szEMG2);
-          iiEMG2++;
-        }
-        // END CRITICAL SECTION - release lock
-        if ( !ReleaseMutex(hMutex))
-          mexErrMsgTxt("Failed to release lock\n");
-        break;
-      case WAIT_ABANDONED:
-        mexErrMsgTxt("Acquired abandoned lock\n");
-        break;
+
+    // Iteratively drain the queue while filling outDataN matrices
+    while (iiIMU1<szIMU1) { // Read from Myo 1 IMU
+      frameIMU1 = collector.getFrameIMU(1);
+      fillOutputIMU(outData1,frameIMU1,iiIMU1,szIMU1);
+      iiIMU1++;
     }
+    while (iiEMG1<szEMG1) { // Read from Myo 1 EMG
+      frameEMG1 = collector.getFrameEMG(1);
+      fillOutputEMG(outData1,frameEMG1,iiEMG1,szEMG1);
+      iiEMG1++;
+    }
+    while (iiIMU2<szIMU2) { // Read from Myo 2 IMU
+      frameIMU2 = collector.getFrameIMU(2);
+      fillOutputIMU(outData2,frameIMU2,iiIMU2,szIMU2);
+      iiIMU2++;
+    }
+    while (iiEMG2<szEMG2) { // Read from Myo 2 EMG
+      frameEMG2 = collector.getFrameEMG(2);
+      fillOutputEMG(outData2,frameEMG2,iiEMG2,szEMG2);
+      iiEMG2++;
+    }
+    // END CRITICAL SECTION - release lock
+    if ( !ReleaseMutex(hMutex))
+      mexErrMsgTxt("Failed to release lock\n");
     
     // Assign outDataN matrices to MATLAB struct matrix
     plhs[DATA_STRUCT_OUT_NUM] = mxCreateStructMatrix(1,countMyos,NUM_FIELDS,output_fields);
@@ -331,6 +393,9 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     mexUnlock();
     if (pHub!=NULL)
       delete pHub;
+    pHub = NULL; // forget the deleted Hub, its Myo and their MyoData so a
+    pMyo = NULL; // later init in this session starts clean
+    collector.reset();
     
   } else {
     mexErrMsgTxt("unknown command!\n");
