@@ -4,6 +4,8 @@ I'm humbled to see the overwhelming support and utility this project has contrib
 
 But life goes on, I have moved on to new endeavors, and as you probably know, Thalmic Labs no longer exists to produce nor support Myo. Because of these factors, I will no longer be actively supporting MyoMex.
 
+Check out [@ztjona's fork](https://github.com/ztjona/MyoMex/tree/master) for fixes submitted via [PR #21](https://github.com/mark-toma/MyoMex/pull/21).
+
 ## Myo SDK Redist
 
 As I recall (loosely), there are two things you need to use this project in addition to the MATLAB/Simulink dependencies:
